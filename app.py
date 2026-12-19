@@ -10,7 +10,7 @@ st.set_page_config(page_title="Regime Screener", layout="wide")
 STATUS_C = {"TRADE": "#16a34a", "WATCH": "#f59e0b", "IDLE": "#94a3b8"}
 REGIME_C = {"RANGE": "#3b82f6", "TREND": "#16a34a", "TRANSITION": "#94a3b8"}
 VOL_C = {"COMPRESSION": "#8b5cf6", "NORMAL": "#94a3b8", "EXPANSION": "#f97316", "EXTREME": "#dc2626"}
-ACT_C = {"YES": "#16a34a", "skip (limit)": "#94a3b8"}
+ACT_C = {"YES": "#16a34a", "skip (limit)": "#94a3b8", "skip (sector)": "#94a3b8"}
 
 INDEX = {"NIFTY": "^NSEI", "NIFTY 50": "^NSEI", "SENSEX": "^BSESN", "BANK NIFTY": "^NSEBANK", "BANKNIFTY": "^NSEBANK",
          "NIFTY BANK": "^NSEBANK", "NIFTY IT": "^CNXIT", "NIFTY AUTO": "^CNXAUTO", "NIFTY PHARMA": "^CNXPHARMA",
@@ -39,16 +39,28 @@ def fetch(tickers): return rs.load_yahoo(list(tickers), "5y")
 @st.cache_data(ttl=900, show_spinner=False)
 def fetch_any(sym):
     import yfinance as yf
-    df = yf.Ticker(sym).history(period="5y", auto_adjust=True)
-    if len(df): df.index = df.index.tz_localize(None)
-    return df
+    return rs.clean(yf.Ticker(sym).history(period="5y", auto_adjust=True))
+
+def market_block(idx, c):
+    """Market kill-switch: no new longs when Nifty volatility is extreme or the index is sharply off its recent high."""
+    if "^NSEI" not in idx: return None
+    raw = idx["^NSEI"]
+    d = rs.prepare(raw, c).dropna(subset=["atr_ratio"])
+    if d.empty: return None
+    m, hi = d.iloc[-1], raw.Close.iloc[-20:].max()
+    if m.atr_ratio >= c.atr_extreme: return f"Nifty volatility extreme, ATR ratio {m.atr_ratio:.2f}"
+    if m.Close <= (1 - c.mkt_dd) * hi: return f"Nifty is {100*(1-m.Close/hi):.0f}% below its 20-day high"
+    return None
 
 @st.cache_data(ttl=900, show_spinner=False)
 def analyze(tk, capital, risk, short):
     c = cfg(capital, risk)
-    prepared = {t: rs.prepare(df, c) for t, df in fetch(tk).items()}
-    rows = [r for t, d in prepared.items() if (r := rs.screen_one(t, d, c, short))]
-    return pd.DataFrame(rows), prepared
+    data = fetch(tk)
+    block = market_block(fetch(("^NSEI",)), c)
+    prepared = {t: rs.prepare(df, c) for t, df in data.items()}
+    ref = max((d.index[-1].date() for d in prepared.values()), default=None)
+    rows = [r for t, d in prepared.items() if (r := rs.screen_one(t, d, c, short, ref, block))]
+    return pd.DataFrame(rows), prepared, dict(missing=[t for t in tk if t not in data], ref=ref, block=block)
 
 # ------------------------------------------------------------------ visual helpers
 st.markdown("""<style>
@@ -79,15 +91,17 @@ def paint(df, maps):
         if col in df.columns: sty = sty.map(lambda v, m=m: f(v, m), subset=[col])
     return sty
 
-def trade_card(r):
+def trade_card(r, show_size=True):
     risk, rew = abs(r["entry"] - r["stop"]), abs(r["target"] - r["entry"])
     rp = 100 * risk / (risk + rew)
     act = r.get("action", "")
+    size = (f"Buy {int(r['qty'])} shares · Risk ₹{r['risk_amt']:,.0f} · " if show_size else "") + f"Reward/risk {r['rr']:.2f} · Regime {r['regime']}"
+    chase = f"<div class='sm' style='margin-top:4px'>⚠️ Skip the trade if the next open is beyond <b>{r['max_entry']:,.2f}</b> (the price has already run away).</div>" if r.get("max_entry") == r.get("max_entry") else ""
     st.markdown(f"""<div class="card"><div class="row"><b style="font-size:17px">{r['ticker']}</b>
     <span>{chip(r['signal'].replace('_', ' '), '#0ea5e9')} {chip(act, ACT_C.get(act, '#94a3b8')) if act else ''}</span></div>
     <div class="bar"><div style="width:{rp:.1f}%;background:#dc2626"></div><div style="width:{100-rp:.1f}%;background:#16a34a"></div></div>
     <div class="row sm"><span style="color:#dc2626"><b>Stop {r['stop']:,.2f}</b></span><span><b>Entry {r['entry']:,.2f}</b></span><span style="color:#16a34a"><b>Target {r['target']:,.2f}</b></span></div>
-    <div class="sm" style="margin-top:6px">Buy {int(r['qty'])} shares · Risk ₹{r['risk_amt']:,.0f} · Reward/risk {r['rr']:.2f} · Regime {r['regime']} · Size ×{r['size_mult']:.2f}</div></div>""", unsafe_allow_html=True)
+    <div class="sm" style="margin-top:6px">{size}</div>{chase}</div>""", unsafe_allow_html=True)
 
 def gauge(title, value, rng, steps, fmt=".1f"):
     f = go.Figure(go.Indicator(mode="gauge+number", value=value, title={"text": title}, number={"valueformat": fmt},
@@ -128,6 +142,7 @@ with st.sidebar:
     risk = st.number_input("Risk per trade (%)", min_value=0.1, max_value=5.0, value=1.0, step=0.1)
     max_pos = st.number_input("Max open positions", min_value=1, value=5)
     max_heat = st.number_input("Max total risk (% of capital)", min_value=0.5, value=4.0, step=0.5)
+    max_sec = st.number_input("Max positions per sector", min_value=1, value=2)
     short = st.checkbox("Include short signals")
     bt = st.checkbox("Run backtest (slower)")
     if st.button("Refresh data", type="primary"):
@@ -144,6 +159,11 @@ if "^NSEI" in idx:
     {chip('Volatility ' + m.vol_state + ' (' + format(m.atr_ratio, '.2f') + ')', VOL_C[m.vol_state])}
     <div class="sm" style="margin-top:6px">{'Longs have market support.' if up else 'Market is weak: be selective with longs.'}</div></div>""", unsafe_allow_html=True)
 
+_blk = market_block(idx, cfg(capital, risk))
+if _blk:
+    st.markdown(f"""<div class="banner" style="border-color:#dc2626;background:#dc262622"><b style="font-size:18px">🛑 MARKET KILL-SWITCH ON: new long trades are blocked</b>
+    <div class="sm">{_blk}. Capital protection comes first; wait for the market to calm down.</div></div>""", unsafe_allow_html=True)
+
 tab_scan, tab_look = st.tabs(["Scanner", "Look up any stock or index"])
 
 # ------------------------------------------------------------------ scanner
@@ -153,15 +173,19 @@ with tab_scan:
         st.warning("Add at least one NSE symbol in the sidebar.")
     else:
         with st.spinner(f"Analysing {len(tk)} stocks..."):
-            res, prepared = analyze(tk, capital, risk, short)
+            res, prepared, health = analyze(tk, capital, risk, short)
         if res.empty:
             st.error("No data came back. Check the symbols or press Refresh data in a minute.")
         else:
             res = res.copy(); res["action"] = ""
-            heat, n = 0.0, 0
+            res["sector"] = res.ticker.map(lambda t: rs.SECTOR.get(t, t))
+            heat, n, sec_n = 0.0, 0, {}
             for i in res[res.status == "TRADE"].sort_values("rr", ascending=False).index:
-                if n < max_pos and heat + res.at[i, "risk_amt"] <= capital * max_heat / 100:
-                    res.at[i, "action"] = "YES"; heat += res.at[i, "risk_amt"]; n += 1
+                sec = res.at[i, "sector"]
+                if sec_n.get(sec, 0) >= max_sec:
+                    res.at[i, "action"] = "skip (sector)"
+                elif n < max_pos and heat + res.at[i, "risk_amt"] <= capital * max_heat / 100:
+                    res.at[i, "action"] = "YES"; heat += res.at[i, "risk_amt"]; n += 1; sec_n[sec] = sec_n.get(sec, 0) + 1
                 else:
                     res.at[i, "action"] = "skip (limit)"
             taken = res[res["action"] == "YES"]
@@ -171,7 +195,12 @@ with tab_scan:
             w.metric("🟡 Watch", int((res.status == "WATCH").sum()))
             i_.metric("⚪ Idle", int((res.status == "IDLE").sum()))
             h.metric("Risk in plan", f"₹{heat:,.0f}", f"{100*heat/capital:.2f}% of capital", delta_color="off")
-            cols = ["ticker", "action", "signal", "close", "entry", "stop", "target", "rr", "qty", "risk_amt", "regime", "adx", "z", "atr_ratio", "vol_state", "size_mult"]
+            flagged = res[res.note.str.startswith(("STALE", "DATA CHECK"))]
+            with st.expander(f"Data health: {'all clear' if flagged.empty and not health['missing'] else 'ATTENTION NEEDED'}"):
+                st.write(f"Latest trading date in the data: **{health['ref']}**. Received {len(prepared)} of {len(tk)} stocks.")
+                if health["missing"]: st.warning("No usable data for: " + ", ".join(health["missing"]))
+                for _, fr in flagged.iterrows(): st.warning(f"{fr['ticker']}: {fr['note']}")
+            cols = ["ticker", "action", "sector", "signal", "close", "entry", "stop", "target", "max_entry", "rr", "qty", "risk_amt", "regime", "adx", "z", "atr_ratio", "vol_state", "size_mult"]
             maps = {"status": STATUS_C, "regime": REGIME_C, "vol_state": VOL_C, "action": ACT_C}
             t0, t1, t2, t3, t4 = st.tabs(["Overview", "Trade plan", "Watch (compression)", "All stocks", "Chart a stock"])
             with t0:
@@ -199,6 +228,13 @@ with tab_scan:
                                  xaxis_range=[0, xmax], yaxis_range=[0, ymax], margin=dict(t=50, b=10))
                 st.plotly_chart(mp, width="stretch")
             with t1:
+                with st.expander("Before you place ANY order, check these by hand (the app cannot)"):
+                    st.markdown("""- **Results or events:** is the company announcing earnings, a dividend, a split or an AGM in the next few days? Skip if yes.
+- **News:** read the latest headlines for the stock. A drop with bad news is not a dip to buy.
+- **Exchange surveillance:** make sure it is not on the ASM/GSM list or in the trade-to-trade segment, and not stuck near a circuit limit.
+- **Shorts:** only possible in F&O stocks through futures, in lot sizes, and not if the stock is in the F&O ban list.
+- **Big market events:** budget, RBI policy, elections and global shocks can gap everything. Consider staying out the day before.
+- **Orders:** use a stop-loss (or GTT) order the moment you buy. Skip the trade if the next open is beyond the "skip" price shown.""")
                 d = res[res.status == "TRADE"].sort_values("rr", ascending=False)
                 if len(d):
                     st.write(f"**{len(d)} stock(s) passed every filter.** YES means it fits your position and risk limits.")
@@ -255,6 +291,7 @@ with tab_look:
             c = cfg(capital, risk)
             d = rs.prepare(df, c)
             r = rs.screen_one(sym, d, c, True)
+            indian = sym.endswith((".NS", ".BO")) or sym in ("^NSEI", "^BSESN", "^NSEBANK", "^NSMIDCP", "^CRSLDX", "^INDIAVIX") or sym.startswith("^CNX")
             last = d.dropna(subset=["adx", "atr_ratio", "sma200", "z"]).iloc[-1]
             chg = 100 * (d.Close.iloc[-1] / d.Close.iloc[-2] - 1)
             stt = r["status"] if r else "IDLE"
@@ -265,7 +302,8 @@ with tab_look:
             {chip(last.vol_state, VOL_C[last.vol_state])} {chip('Above 200 SMA' if last.Close > last.sma200 else 'Below 200 SMA', '#16a34a' if last.Close > last.sma200 else '#dc2626')}
             <span class="sm">as of {d.index[-1].date()}</span></div></div>""", unsafe_allow_html=True)
             if stt == "TRADE":
-                trade_card({**r, "action": ""})
+                trade_card({**r, "action": ""}, show_size=indian)
+                if not indian: st.info("Share quantity is not shown: your capital is in rupees but this symbol trades in another currency. Use the levels only.")
                 if sym.startswith("^"): st.info("An index cannot be bought directly. Use an index ETF, futures or options if you want to act on it.")
             g1, g2, g3 = st.columns(3)
             g1.plotly_chart(gauge("ADX (trend strength)", last.adx, [0, 60], [(0, 25, "rgba(59,130,246,.40)"), (25, 30, "rgba(148,163,184,.30)"), (30, 60, "rgba(22,163,74,.40)")]), width="stretch")
@@ -288,4 +326,4 @@ with tab_look:
                 else:
                     st.write("No historical signals for this symbol.")
 
-st.caption("Entry is the last close; place orders at the next open and recheck levels. Entry triggers, stops, targets and portfolio limits are assumptions, not from the source slides. Not investment advice.")
+st.caption("Entry is the last close; place orders at the next open and recheck levels. Backtests assume 0.3% round-trip costs and use today\u2019s Nifty 50 members, so they flatter the real edge. Entry triggers, stops, targets and portfolio limits are assumptions, not from the source slides. Not investment advice.")

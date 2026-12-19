@@ -41,7 +41,31 @@ class Config:
     stop_atr: float = 2.0;  rr: float = 2.0;  min_rr: float = 1.0
     time_stop_mr: int = 10;  time_stop_bo: int = 20
     capital: float = 1_000_000;  risk_pct: float = 0.01;  max_pos_pct: float = 0.20
-    cost: float = 0.001                                # round-trip, fraction of price
+    cost: float = 0.003                                # round-trip incl. STT, brokerage, slippage (realistic for Indian delivery)
+    # --- safety layer (added after audit) ---
+    min_turnover: float = 5e7      # skip stocks whose 20-day average traded value is below Rs 5 crore
+    max_adv_pct: float = 0.01      # never size above 1% of average daily volume
+    event_drop: float = 0.08       # 3-day move of 8%+ against a mean-reversion trade = news event, not a dip
+    chase_frac: float = 0.25       # skip entry if next open is more than 0.25R beyond the signal price
+    max_ext_atr: float = 4.0       # skip breakouts already stretched more than 4 ATR from the 20-day average
+    gap_buf: float = 0.25          # size as if the stop were 25% wider (overnight gaps slip past stops)
+    stale_days: int = 3            # flag stocks whose last bar is older than the rest of the list
+    max_move: float = 0.20         # 20%+ one-day move in last 3 bars = verify (split, bad tick or news)
+    mkt_dd: float = 0.08           # market kill-switch: Nifty 8% below its 20-day high
+
+SECTOR = {}
+for _sec, _names in {
+    "Banks": "HDFCBANK ICICIBANK SBIN KOTAKBANK AXISBANK INDUSINDBK",
+    "Financials": "BAJFINANCE BAJAJFINSV SHRIRAMFIN SBILIFE HDFCLIFE",
+    "IT": "TCS INFY WIPRO HCLTECH TECHM",
+    "Oil, gas and power": "RELIANCE ONGC BPCL COALINDIA NTPC POWERGRID",
+    "Metals": "TATASTEEL JSWSTEEL HINDALCO",
+    "Auto": "MARUTI M&M EICHERMOT HEROMOTOCO",
+    "FMCG": "HINDUNILVR ITC NESTLEIND BRITANNIA TATACONSUM",
+    "Pharma and health": "SUNPHARMA CIPLA DRREDDY DIVISLAB APOLLOHOSP",
+    "Infra and cement": "LT ULTRACEMCO GRASIM ADANIPORTS ADANIENT BEL",
+    "Consumer and telecom": "TITAN ASIANPAINT TRENT BHARTIARTL"}.items():
+    for _n in _names.split(): SECTOR[_n] = _sec
 
 SIGNALS = [("MR_LONG", 1), ("MR_SHORT", -1), ("BO_LONG", 1), ("BO_SHORT", -1)]
 
@@ -57,6 +81,9 @@ def wilder(s, n):
 
 def prepare(df, c):
     d = df[["Open", "High", "Low", "Close"]].astype(float).copy()
+    v = df["Volume"].astype(float) if "Volume" in df else pd.Series(np.nan, index=df.index)
+    if not (v > 0).any(): v = pd.Series(np.nan, index=df.index)      # indices carry no volume
+    d["Volume"] = v
     h, l, cl = d.High, d.Low, d.Close
     pc = cl.shift(1)
     tr = pd.concat([h - l, (h - pc).abs(), (l - pc).abs()], axis=1).max(axis=1)
@@ -75,6 +102,12 @@ def prepare(df, c):
     d["don_hi"] = h.rolling(c.don_len).max().shift(1)
     d["don_lo"] = l.rolling(c.don_len).min().shift(1)
     d["rvol"] = np.log(cl / pc).rolling(c.vol_len).std() * np.sqrt(252)
+    d["turnover"] = (cl * d.Volume).rolling(20, min_periods=10).mean()
+    d["advol"] = d.Volume.rolling(20, min_periods=10).mean()
+    d["ret1"] = cl / pc - 1
+    d["ret3"] = cl.pct_change(3)
+    d["maxmove3"] = d.ret1.abs().rolling(3).max()
+    d["ext"] = (cl - d.sma20) / d.atr
     d["regime"] = np.select([d.adx < c.adx_range, d.adx > c.adx_trend], ["RANGE", "TREND"], "TRANSITION")
     d["vol_state"] = np.select(
         [d.atr_ratio >= c.atr_extreme, d.atr_ratio >= c.atr_expand, d.atr_ratio < c.atr_compress],
@@ -87,9 +120,11 @@ def prepare(df, c):
     above, below = cl > d.sma200, cl < d.sma200
     d["raw_MR_LONG"], d["raw_MR_SHORT"] = d.z <= -c.z_thr, d.z >= c.z_thr
     d["raw_BO_LONG"], d["raw_BO_SHORT"] = cl > d.don_hi, cl < d.don_lo
-    d["ok_MR_LONG"], d["ok_MR_SHORT"] = rng & above & notx, rng & below & notx
-    d["ok_BO_LONG"] = trd & above & (d.pdi > d.mdi) & notx
-    d["ok_BO_SHORT"] = trd & below & (d.mdi > d.pdi) & notx
+    liquid = d.turnover.isna() | (d.turnover >= c.min_turnover)
+    d["ok_MR_LONG"] = rng & above & notx & liquid & (d.ret3 > -c.event_drop)
+    d["ok_MR_SHORT"] = rng & below & notx & liquid & (d.ret3 < c.event_drop)
+    d["ok_BO_LONG"] = trd & above & (d.pdi > d.mdi) & notx & liquid & (d.ext <= c.max_ext_atr)
+    d["ok_BO_SHORT"] = trd & below & (d.mdi > d.pdi) & notx & liquid & (d.ext >= -c.max_ext_atr)
     return d
 
 # ---------------------------------------------------------------- screening
@@ -106,30 +141,50 @@ def block_reasons(r, name, dr, c):
     if (dr == 1) != (r.Close > r.sma200): out.append("wrong side of 200 SMA")
     if r.vol_state == "EXTREME": out.append(f"ATR ratio {r.atr_ratio:.2f} extreme")
     if name.startswith("BO") and ((dr == 1 and r.pdi <= r.mdi) or (dr == -1 and r.mdi <= r.pdi)): out.append("DI disagrees")
+    if not np.isnan(r.turnover) and r.turnover < c.min_turnover: out.append(f"too illiquid (avg turnover Rs {r.turnover/1e7:.1f} cr)")
+    if name == "MR_LONG" and r.ret3 <= -c.event_drop: out.append(f"fell {abs(r.ret3):.0%} in 3 days: likely news, not a normal dip")
+    if name == "MR_SHORT" and r.ret3 >= c.event_drop: out.append(f"rose {r.ret3:.0%} in 3 days: likely news")
+    if name == "BO_LONG" and r.ext > c.max_ext_atr: out.append("already stretched far above its average (late entry)")
+    if name == "BO_SHORT" and r.ext < -c.max_ext_atr: out.append("already stretched far below its average (late entry)")
     return out
 
-def screen_one(t, d, c, allow_short):
+def screen_one(t, d, c, allow_short, ref_date=None, block_long=None):
     d = d.dropna(subset=["adx", "atr_ratio", "sma200", "z", "rvol", "don_hi"])
     if d.empty: return None
     r = d.iloc[-1]
-    row = dict(ticker=t, date=d.index[-1].date(), close=round(r.Close, 2), regime=r.regime, adx=round(r.adx, 1),
+    last = d.index[-1].date()
+    row = dict(ticker=t, date=last, close=round(r.Close, 2), regime=r.regime, adx=round(r.adx, 1),
                z=round(r.z, 2), atr_ratio=round(r.atr_ratio, 2), vol_state=r.vol_state,
                above_200sma=bool(r.Close > r.sma200), size_mult=round(r.size_mult, 2),
-               status="IDLE", signal="", entry=np.nan, stop=np.nan, target=np.nan, rr=np.nan, qty=0, risk_amt=np.nan, note="")
+               status="IDLE", signal="", entry=np.nan, stop=np.nan, target=np.nan, rr=np.nan, qty=0, risk_amt=np.nan,
+               max_entry=np.nan, note="")
+    if ref_date is not None and (ref_date - last).days > c.stale_days:
+        row["note"] = f"STALE DATA: last bar is {last}, the rest of the list is at {ref_date}. Possible halt or data problem."
+        return row
+    if r.maxmove3 > c.max_move:
+        row["note"] = f"DATA CHECK: a {r.maxmove3:.0%} one-day move in the last 3 days. Could be an unadjusted split/bonus, a bad tick or real news. Verify before trading."
+        return row
     blocked = []
     for name, dr in SIGNALS:
         if dr == -1 and not allow_short: continue
         if not r[f"raw_{name}"]: continue
+        if dr == 1 and block_long:
+            blocked.append(f"{name}: MARKET KILL-SWITCH ({block_long})"); continue
         if r[f"ok_{name}"]:
             e, s, tg, rr, risk = levels(r, name, dr, c)
             if rr < c.min_rr:
                 blocked.append(f"{name}: R:R {rr:.2f} < {c.min_rr}"); continue
             risk_amt = c.capital * c.risk_pct * r.size_mult
-            qty = int(min(risk_amt / risk, c.max_pos_pct * c.capital / e))
+            qty = int(min(risk_amt / (risk * (1 + c.gap_buf)), c.max_pos_pct * c.capital / e))
+            capped = False
+            if not np.isnan(r.advol):
+                cap = int(c.max_adv_pct * r.advol)
+                if qty > cap: qty, capped = cap, True
             if qty < 1: blocked.append(f"{name}: size < 1 share"); continue
             row.update(status="TRADE", signal=name, entry=round(e, 2), stop=round(s, 2), target=round(tg, 2),
                        rr=round(rr, 2), qty=qty, risk_amt=round(qty * risk, 0),
-                       note=f"{'LONG' if dr == 1 else 'SHORT'} | size x{r.size_mult:.2f}")
+                       max_entry=round(e + dr * c.chase_frac * risk, 2),
+                       note=f"{'LONG' if dr == 1 else 'SHORT'} | size x{r.size_mult:.2f}" + (" | capped by liquidity" if capped else ""))
             return row
         blocked.append(f"{name}: " + ", ".join(block_reasons(r, name, dr, c)))
     if blocked:
@@ -169,6 +224,7 @@ def backtest_ticker(t, d, c):
     return trades
 
 def stats(g):
+    g = g.sort_values("date")
     r = g.r
     cum = r.cumsum()
     return pd.Series(dict(trades=len(r), win_pct=round(100 * (r > 0).mean(), 1), avg_R=round(r.mean(), 3),
@@ -206,12 +262,32 @@ def demo_data(k=8, n=1600, seed=7):
     for i in range(k):
         vol = np.where((np.arange(n) // 250) % 2 == 0, 0.012, 0.022)
         drift = np.where((np.arange(n) // 400) % 2 == 0, 0.0006, -0.0002)
-        ret = rng.normal(drift, vol); c = 100 * np.exp(np.cumsum(ret))
+        ret = rng.normal(drift, vol); c = 100 * np.exp(np.cumsum(ret)); vol_ = rng.uniform(5e5, 2e6, n)
         o = np.r_[c[0], c[:-1]] * (1 + rng.normal(0, 0.003, n))
         hi = np.maximum(o, c) * (1 + np.abs(rng.normal(0, 0.006, n)))
         lo = np.minimum(o, c) * (1 - np.abs(rng.normal(0, 0.006, n)))
-        out[f"DEMO{i+1}"] = pd.DataFrame(dict(Open=o, High=hi, Low=lo, Close=c), index=idx)
+        out[f"DEMO{i+1}"] = pd.DataFrame(dict(Open=o, High=hi, Low=lo, Close=c, Volume=vol_), index=idx)
     return out
+
+def drop_partial(df):
+    """Drop today's unfinished candle for Indian symbols (market closes 15:30 IST, data settles ~15:45)."""
+    try:
+        tz = df.index.tz
+        if tz is not None and "Kolkata" in str(tz) and len(df):
+            now = pd.Timestamp.now(tz)
+            if df.index[-1].date() == now.date() and (now.hour, now.minute) < (15, 45): df = df.iloc[:-1]
+    except Exception:
+        pass
+    return df
+
+def clean(df):
+    """Remove empty/zero/negative rows and the partial live candle; make the index timezone-naive."""
+    if df is None or len(df) == 0: return df
+    df = df.dropna(subset=["Open", "High", "Low", "Close"])
+    df = df[(df[["Open", "High", "Low", "Close"]] > 0).all(axis=1)]
+    df = drop_partial(df)
+    if len(df) and df.index.tz is not None: df.index = df.index.tz_localize(None)
+    return df[~df.index.duplicated(keep="last")]
 
 def load_yahoo(tickers, period):
     try: import yfinance as yf
@@ -220,8 +296,8 @@ def load_yahoo(tickers, period):
     for t in tickers:
         sym = t if "." in t or t.startswith("^") else t + ".NS"
         try:
-            df = yf.Ticker(sym).history(period=period, auto_adjust=True)
-            if len(df) > 260: df.index = df.index.tz_localize(None); out[t] = df
+            df = clean(yf.Ticker(sym).history(period=period, auto_adjust=True))
+            if df is not None and len(df) > 260: out[t] = df
             else: print(f"skip {t}: not enough data", file=sys.stderr)
         except Exception as e: print(f"skip {t}: {e}", file=sys.stderr)
     return out
