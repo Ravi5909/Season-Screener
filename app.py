@@ -59,6 +59,11 @@ st.markdown("""<style>
 .bar{display:flex;height:14px;border-radius:7px;overflow:hidden;margin:9px 0 5px}
 .sm{font-size:13px;opacity:.85}
 .banner{border-left:6px solid;border-radius:8px;padding:12px 16px;margin:10px 0;background:rgba(128,128,128,.08)}
+[data-testid="stMetric"]{background:rgba(128,128,128,.08);border:1px solid rgba(128,128,128,.25);border-radius:12px;padding:10px 14px}
+.stTabs [data-baseweb="tab"]{font-weight:600;font-size:15px}
+.card{box-shadow:0 2px 10px rgba(0,0,0,.18)}
+.hero{box-shadow:0 4px 18px rgba(0,0,0,.35);border:1px solid rgba(34,211,238,.25)}
+#MainMenu,footer{visibility:hidden}
 </style>
 <div class="hero"><b>Regime Screener</b><div>Live daily data from Yahoo Finance. Run after 3:30 PM IST so the last candle is complete.</div></div>""", unsafe_allow_html=True)
 
@@ -86,7 +91,7 @@ def trade_card(r):
 
 def gauge(title, value, rng, steps, fmt=".1f"):
     f = go.Figure(go.Indicator(mode="gauge+number", value=value, title={"text": title}, number={"valueformat": fmt},
-        gauge={"axis": {"range": rng}, "bar": {"color": "#0f172a", "thickness": .25},
+        gauge={"axis": {"range": rng}, "bar": {"color": "#22d3ee", "thickness": .3},
                "steps": [{"range": [a, b], "color": c} for a, b, c in steps]}))
     f.update_layout(height=210, margin=dict(t=50, b=10, l=25, r=25))
     return f
@@ -256,16 +261,16 @@ with tab_look:
             msg = {"TRADE": f"TRADE: {r['note']} ({r['signal'].replace('_', ' ')})" if r else "", "WATCH": "WATCH: " + (r["note"] if r else ""),
                    "IDLE": "IDLE: " + ((r or {}).get("note") or "no signal today, sit out")}[stt]
             st.markdown(f"""<div class="banner" style="border-color:{STATUS_C[stt]};background:{STATUS_C[stt]}22"><b style="font-size:20px">{msg}</b>
-            <div style="margin-top:6px">{chip(f'{d.Close.iloc[-1]:,.2f} ({chg:+.2f}%)', '#0f172a')} {chip(last.regime, REGIME_C[last.regime])}
+            <div style="margin-top:6px">{chip(f'{d.Close.iloc[-1]:,.2f} ({chg:+.2f}%)', '#334155')} {chip(last.regime, REGIME_C[last.regime])}
             {chip(last.vol_state, VOL_C[last.vol_state])} {chip('Above 200 SMA' if last.Close > last.sma200 else 'Below 200 SMA', '#16a34a' if last.Close > last.sma200 else '#dc2626')}
             <span class="sm">as of {d.index[-1].date()}</span></div></div>""", unsafe_allow_html=True)
             if stt == "TRADE":
                 trade_card({**r, "action": ""})
                 if sym.startswith("^"): st.info("An index cannot be bought directly. Use an index ETF, futures or options if you want to act on it.")
             g1, g2, g3 = st.columns(3)
-            g1.plotly_chart(gauge("ADX (trend strength)", last.adx, [0, 60], [(0, 25, "#bfdbfe"), (25, 30, "#e2e8f0"), (30, 60, "#bbf7d0")]), width="stretch")
-            g2.plotly_chart(gauge("ATR ratio (volatility)", last.atr_ratio, [0, 3], [(0, .7, "#ddd6fe"), (.7, 1.8, "#e2e8f0"), (1.8, 2.2, "#fed7aa"), (2.2, 3, "#fecaca")], ".2f"), width="stretch")
-            g3.plotly_chart(gauge("Z-score (stretch)", last.z, [-4, 4], [(-4, -2, "#bbf7d0"), (-2, 2, "#e2e8f0"), (2, 4, "#fecaca")], ".2f"), width="stretch")
+            g1.plotly_chart(gauge("ADX (trend strength)", last.adx, [0, 60], [(0, 25, "rgba(59,130,246,.40)"), (25, 30, "rgba(148,163,184,.30)"), (30, 60, "rgba(22,163,74,.40)")]), width="stretch")
+            g2.plotly_chart(gauge("ATR ratio (volatility)", last.atr_ratio, [0, 3], [(0, .7, "rgba(139,92,246,.45)"), (.7, 1.8, "rgba(148,163,184,.30)"), (1.8, 2.2, "rgba(249,115,22,.45)"), (2.2, 3, "rgba(220,38,38,.40)")], ".2f"), width="stretch")
+            g3.plotly_chart(gauge("Z-score (stretch)", last.z, [-4, 4], [(-4, -2, "rgba(22,163,74,.40)"), (-2, 2, "rgba(148,163,184,.30)"), (2, 4, "rgba(220,38,38,.40)")], ".2f"), width="stretch")
             rows = [("ADX regime", f"ADX {last.adx:.1f}", {"RANGE": ("✅", "Range: mean reversion allowed"), "TREND": ("✅", "Trend: breakouts only"), "TRANSITION": ("⚠️", "25 to 30: no new trades")}[last.regime]),
                     ("Volatility", f"ATR ratio {last.atr_ratio:.2f}", {"COMPRESSION": ("👀", "Compression: watch for breakout"), "NORMAL": ("✅", "Normal"), "EXPANSION": ("⚠️", "Expansion: size cut 50%"), "EXTREME": ("⛔", "Extreme: no new trades")}[last.vol_state]),
                     ("200 SMA", f"{last.Close:,.2f} vs {last.sma200:,.2f}", ("✅", "Longs allowed") if last.Close > last.sma200 else ("⚠️", "Shorts only")),
