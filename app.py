@@ -63,15 +63,15 @@ if run or "ran" not in st.session_state:
         (st.success if side == "above" and m.vol_state != "EXTREME" else st.warning)(msg + (" Longs have market support." if side == "above" else " Market is weak: be selective with longs."))
 
     # portfolio limits: rank trades by reward/risk, keep within position and total-risk caps
-    res["take"] = ""
+    res["action"] = ""
     tr_idx = res[res.status == "TRADE"].sort_values("rr", ascending=False).index
     heat, n = 0.0, 0
     for i in tr_idx:
         if n < max_pos and heat + res.at[i, "risk_amt"] <= capital * max_heat / 100:
-            res.at[i, "take"] = "YES"; heat += res.at[i, "risk_amt"]; n += 1
+            res.at[i, "action"] = "YES"; heat += res.at[i, "risk_amt"]; n += 1
         else:
-            res.at[i, "take"] = "skip (limit)"
-    taken = res[res.take == "YES"]
+            res.at[i, "action"] = "skip (limit)"
+    taken = res[res["action"] == "YES"]
     a, b, w, i_, h = st.columns(5)
     a.metric("Data as of", str(res.date.max()))
     b.metric("Trade", int((res.status == "TRADE").sum()))
@@ -79,7 +79,7 @@ if run or "ran" not in st.session_state:
     i_.metric("Idle", int((res.status == "IDLE").sum()))
     h.metric("Risk in plan", f"₹{heat:,.0f}", f"{100*heat/capital:.2f}% of capital", delta_color="off")
 
-    cols = ["ticker", "take", "signal", "close", "entry", "stop", "target", "rr", "qty", "risk_amt", "regime", "adx", "z", "atr_ratio", "size_mult"]
+    cols = ["ticker", "action", "signal", "close", "entry", "stop", "target", "rr", "qty", "risk_amt", "regime", "adx", "z", "atr_ratio", "size_mult"]
     t1, t2, t3, t4 = st.tabs(["Trade plan", "Watch (compression)", "All stocks", "Chart a stock"])
     with t1:
         d = res[res.status == "TRADE"]
